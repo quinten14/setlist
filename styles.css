@@ -401,3 +401,37 @@ textarea.input { min-height: 120px; line-height: 1.4; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
+
+/* ---------- Timers: quick rest, timed sets, free timer ---------- */
+.rest-link {
+  border: 0; background: none; padding: 0; font: inherit; color: var(--chalk-2);
+  text-decoration: underline; text-decoration-color: var(--line-2); text-underline-offset: 3px;
+}
+.quick-rest { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+.quick-rest > span { font-size: 13px; color: var(--chalk-2); font-weight: 600; margin-right: 2px; }
+.chip.sm { padding: 6px 11px; font-size: 14px; }
+.chip.mine { border-color: var(--p20); color: var(--chalk); }
+.check.play { border-color: var(--p20); }
+.check.play svg { fill: var(--p20); stroke: var(--p20); stroke-width: 1.5; width: 18px; height: 18px; }
+.check.running { background: var(--p20); border-color: var(--p20); }
+.check.running svg { fill: none; stroke: #fff; stroke-width: 2.2; width: 22px; height: 22px; }
+.set.running { background: rgba(47, 107, 211, .16); }
+
+.timer-pick { display: flex; align-items: center; justify-content: center; gap: 18px; margin: 18px 0 16px; }
+.timer-pick output { font-size: 76px; line-height: 1; min-width: 3.2ch; text-align: center; }
+.timer-pick .round {
+  width: 56px; height: 56px; border-radius: 50%; border: 0; background: var(--floor-4);
+  font-family: var(--display); font-weight: 800; font-size: 28px;
+}
+.timer-pick .round:active { background: var(--chalk); color: var(--floor); }
+
+/* Hold running: the bar turns blue like a 20 kg plate. Get ready: yellow. */
+#restbar.work { background: var(--p20); color: #fff; }
+#restbar.work .lbl, #restbar.work button { color: #fff; }
+#restbar.work button { background: rgba(255, 255, 255, .18); }
+#restbar.work button.go { background: #fff; color: var(--p20); }
+#restbar.work .drain { background: rgba(255, 255, 255, .6); }
+#restbar.lead { background: var(--p15); color: var(--floor); }
+#restbar.lead .lbl { color: rgba(31, 34, 40, .75); }
+#restbar.lead .drain { background: rgba(31, 34, 40, .35); }
+#restbar .lbl { overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }

@@ -14,7 +14,8 @@ const PLATE_STYLE = {
 
 /* ================= State ================= */
 const defaultState = () => ({
-  profile: { about: '', defaultRest: 90, bar: 20, increment: 2.5 },
+  profile: { about: '', defaultRest: 90, bar: 20, increment: 2.5, sound: true, timerSecs: 30 },
+  timer: null,
   sessions: [],
   active: null,
   draft: { type: 'Push', custom: '', extra: '', paste: '', copied: false },
@@ -77,8 +78,25 @@ function secsFrom(v) {
   return n <= 10 ? Math.round(n * 60) : Math.round(n);
 }
 const e1rm = (kg, reps) => (kg > 0 && reps > 0) ? kg * (1 + Math.min(reps, 15) / 30) : 0;
-const doneSets = (ex) => ex.sets.filter((s) => s.done && (s.reps > 0));
-const sessionVolume = (ses) => ses.exercises.reduce((a, ex) => a + doneSets(ex).reduce((b, s) => b + (s.kg || 0) * s.reps, 0), 0);
+const doneSets = (ex) => ex.sets.filter((s) => s.done && (s.reps > 0 || s.secs > 0));
+const sessionVolume = (ses) => ses.exercises.reduce((a, ex) => a + doneSets(ex).reduce((b, s) => b + (s.kg || 0) * (s.reps || 0), 0), 0);
+const isTimedSet = (s) => s.secs > 0 && !(s.reps > 0);
+// "60 × 8", "BW × 12", "45s" or "10 kg, 45s" for a timed hold with extra weight.
+const setLabel = (s, sep = ' × ') => isTimedSet(s) ? (s.kg > 0 ? `${fmtKg(s.kg)} kg, ${s.secs}s` : `${s.secs}s`) : `${kgL(s.kg)}${sep}${s.reps}`;
+const TIMED_RE = /plank|\bhold\b|wall sit|dead hang|l-?sit|hollow|isometric|bridge hold|superman hold|static|\bhang\b/i;
+const isTimedName = (n) => TIMED_RE.test(String(n || ''));
+// Hold durations: plain numbers are seconds here (unlike rest times, where 2 means 2 minutes).
+function holdSecs(v) {
+  if (v == null || v === '') return null;
+  if (typeof v === 'number') return v > 0 ? Math.round(v) : null;
+  const s = String(v).toLowerCase();
+  const mmss = s.match(/(\d+):(\d{2})/);
+  if (mmss) return +mmss[1] * 60 + +mmss[2];
+  const n = numFrom(s);
+  if (n == null || n <= 0) return null;
+  return /min/.test(s) ? Math.round(n * 60) : Math.round(n);
+}
+const looksLikeSeconds = (v) => /\d\s*(s|sec|secs|seconds)\b|\d:\d\d|\bmin/i.test(String(v ?? ''));
 const sessionSetCount = (ses) => ses.exercises.reduce((a, ex) => a + doneSets(ex).length, 0);
 const finished = () => S.sessions.filter((s) => s.endedAt).sort((a, b) => b.startedAt - a.startedAt);
 
@@ -86,21 +104,44 @@ function toast(msg) {
   const t = $('#toast'); t.textContent = msg; t.classList.add('show');
   clearTimeout(toast.t); toast.t = setTimeout(() => t.classList.remove('show'), 2200);
 }
-function buzz(p) { try { navigator.vibrate && navigator.vibrate(p); } catch (e) { /* not supported */ } }
-let audioCtx = null;
-function beep() {
+function buzz(p) {
+  try { if (navigator.vibrate && (!navigator.userActivation || navigator.userActivation.hasBeenActive)) navigator.vibrate(p); } catch (e) { /* not supported */ }
+}
+/* ---- Sound that plays over Spotify/YouTube instead of pausing it ----
+   iOS: Safari 17+ lets a page declare an "ambient" audio session, which mixes with other apps.
+   Older iOS would pause your music for a beep, so Setlist stays silent there.
+   Android Chrome: Web Audio does not take audio focus, so music keeps playing. */
+const IS_IOS = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+const CAN_MIX = !IS_IOS || ('audioSession' in navigator);
+try { if ('audioSession' in navigator) navigator.audioSession.type = 'ambient'; } catch (e) { /* not supported */ }
+const soundOn = () => !!S.profile.sound && CAN_MIX;
+let audioCtx = null, audioIdleT = 0;
+function audio() {
+  if (!soundOn()) return null;
   try {
     audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
-    [0, 0.18, 0.36].forEach((t, i) => {
-      const o = audioCtx.createOscillator(), g = audioCtx.createGain();
-      o.frequency.value = i === 2 ? 1320 : 880; o.type = 'sine';
-      g.gain.setValueAtTime(0.0001, audioCtx.currentTime + t);
-      g.gain.exponentialRampToValueAtTime(0.3, audioCtx.currentTime + t + 0.02);
-      g.gain.exponentialRampToValueAtTime(0.0001, audioCtx.currentTime + t + 0.15);
-      o.connect(g).connect(audioCtx.destination); o.start(audioCtx.currentTime + t); o.stop(audioCtx.currentTime + t + 0.16);
-    });
-  } catch (e) { /* audio blocked */ }
+    if (audioCtx.state !== 'running') audioCtx.resume();
+    clearTimeout(audioIdleT);
+    // Let go of the audio hardware shortly after each sound.
+    audioIdleT = setTimeout(() => { try { audioCtx.suspend(); } catch (e) { /* ignore */ } }, 1500);
+    return audioCtx;
+  } catch (e) { return null; }
 }
+function tones(list) {
+  const ctx = audio(); if (!ctx) return;
+  for (const [t, f, d] of list) {
+    const o = ctx.createOscillator(), g = ctx.createGain();
+    o.frequency.value = f; o.type = 'sine';
+    g.gain.setValueAtTime(0.0001, ctx.currentTime + t);
+    g.gain.exponentialRampToValueAtTime(0.28, ctx.currentTime + t + 0.02);
+    g.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + t + d);
+    o.connect(g).connect(ctx.destination); o.start(ctx.currentTime + t); o.stop(ctx.currentTime + t + d + 0.02);
+  }
+}
+const beep = () => tones([[0, 880, 0.15], [0.18, 880, 0.15], [0.36, 1320, 0.3]]);
+const tick = () => tones([[0, 660, 0.08]]);
+const goTone = () => tones([[0, 990, 0.18]]);
+function unlockAudio() { audio(); }
 
 /* ================= Exercise names + library ================= */
 const STOP = new Set(['the', 'a', 'an', 'with', 'on', 'and', 'to', 'of', 'for', 'in', 'exercise']);
@@ -280,19 +321,25 @@ function lastPerformance(name, beforeTs = Infinity) {
   return null;
 }
 function bestBefore(name, beforeTs) {
-  const k = exKey(name); let best = 0, heavy = 0;
+  const k = exKey(name); let best = 0, heavy = 0, hold = 0;
   for (const ses of S.sessions) {
     if (!ses.endedAt || ses.startedAt >= beforeTs) continue;
     for (const ex of ses.exercises) {
       if (exKey(ex.name) !== k) continue;
-      for (const s of doneSets(ex)) { best = Math.max(best, e1rm(s.kg, s.reps)); heavy = Math.max(heavy, s.kg || 0); }
+      for (const s of doneSets(ex)) { best = Math.max(best, e1rm(s.kg, s.reps)); heavy = Math.max(heavy, s.kg || 0); hold = Math.max(hold, s.secs || 0); }
     }
   }
-  return { best, heavy };
+  return { best, heavy, hold };
 }
 function sessionPRs(ses) {
   const out = [];
   for (const ex of ses.exercises) {
+    const holds = doneSets(ex).filter(isTimedSet);
+    if (holds.length) {
+      const prevHold = bestBefore(ex.name, ses.startedAt).hold, longest = Math.max(...holds.map((s) => s.secs));
+      if (prevHold && longest > prevHold) out.push({ name: ex.name, text: `Longest hold: ${longest}s (was ${prevHold}s)` });
+      continue;
+    }
     const ds = doneSets(ex).filter((s) => s.kg > 0);
     if (!ds.length) continue;
     const prev = bestBefore(ex.name, ses.startedAt);
@@ -323,10 +370,10 @@ function buildPrompt() {
   if (S.draft.extra.trim()) lines.push('', 'Today: ' + S.draft.extra.trim());
   lines.push('');
   if (hist.length) {
-    lines.push('My recent sessions (newest first, weight in kg × reps):');
+    lines.push('My recent sessions (newest first, weight in kg × reps, holds in seconds):');
     for (const s of hist) {
       const parts = s.exercises.filter((e) => doneSets(e).length)
-        .map((e) => `${e.name} ${doneSets(e).map((x) => `${kgL(x.kg)}×${x.reps}`).join(', ')}`);
+        .map((e) => `${e.name} ${doneSets(e).map((x) => setLabel(x, '×')).join(', ')}`);
       lines.push(`- ${isoDay(s.startedAt)} ${s.title}: ${parts.join(' | ')}`);
     }
     lines.push('', 'Apply progressive overload: where I hit the top of the rep range on all sets, add weight; otherwise aim for more reps at the same weight.');
@@ -340,7 +387,8 @@ function buildPrompt() {
     '```json',
     '{"title":"Push Day","focus":"Chest, shoulders, triceps","notes":"One short coaching tip","exercises":[{"name":"Barbell Bench Press","sets":4,"reps":"6-8","weight":60,"rest":120,"notes":"optional cue"}]}',
     '```',
-    'weight is in kg per set (use 0 for bodyweight), rest is in seconds.'
+    'weight is in kg per set (use 0 for bodyweight), rest is in seconds.',
+    'For timed exercises such as planks or holds, use "seconds": 30 instead of "reps".'
   );
   return lines.join('\n');
 }
@@ -378,13 +426,24 @@ function normalizeExercise(e) {
     out.sets = out.setsList.length;
   } else out.sets = clamp(parseInt(e.sets, 10) || 3, 1, 12);
   out.reps = String(out.reps ?? '').trim();
+  const explicit = holdSecs(e.seconds ?? e.secs ?? e.duration ?? e.duration_seconds ?? e.time ?? e.hold);
+  if (explicit || looksLikeSeconds(out.reps) || (isTimedName(name) && !out.setsList)) {
+    out.mode = 'time';
+    out.secs = explicit || ((looksLikeSeconds(out.reps) || numFrom(out.reps) >= 10) ? holdSecs(out.reps) : null);
+    out.reps = '';
+    if (out.setsList) out.setsList = e.sets.map((s) => ({ secs: holdSecs(typeof s === 'object' ? (s.seconds ?? s.secs ?? s.duration ?? s.reps) : s) || out.secs, kg: typeof s === 'object' ? numFrom(s.weight ?? s.kg) : out.weight }));
+  }
   return out;
 }
 const LINE_RE = /^\s*(?:\d+[.)]\s*)?[-*•]?\s*(.+?)\s*[:\-–—,]?\s+(\d+)\s*(?:sets?\s*(?:of|x|×)?|x|×)\s*(\d+(?:\s*[-–]\s*\d+)?)(?:\s*reps?)?(?:[^\d]{0,8}?(\d+(?:[.,]\d+)?)\s*kg)?/i;
 function parseLine(line) {
-  const m = line.replace(/\*\*/g, '').match(LINE_RE);
+  const clean = line.replace(/\*\*/g, '');
+  const m = clean.match(LINE_RE);
   if (!m) return null;
-  return { name: m[1].replace(/[:\-–—,]+$/, '').trim(), sets: clamp(+m[2], 1, 12), reps: m[3].replace(/\s/g, ''), weight: m[4] ? numFrom(m[4]) : null, rest: null, notes: '' };
+  const out = { name: m[1].replace(/[:\-–—,]+$/, '').trim(), sets: clamp(+m[2], 1, 12), reps: m[3].replace(/\s/g, ''), weight: m[4] ? numFrom(m[4]) : null, rest: null, notes: '' };
+  const after = clean.slice(m.index + m[0].length);
+  if (/^\s*(s|sec|secs|seconds)\b/i.test(after) || isTimedName(out.name)) { out.mode = 'time'; out.secs = parseInt(out.reps, 10) || null; out.reps = ''; }
+  return out;
 }
 function parsePlan(text) {
   text = String(text || '').trim();
@@ -411,6 +470,18 @@ function parsePlan(text) {
 /* ================= Building workouts ================= */
 function makeExercise(pe) {
   const prev = lastPerformance(pe.name);
+  const info = matchExercise(pe.name);
+  const base = { id: uid(), name: pe.name, dbId: info ? info.id : null, rest: pe.rest || S.profile.defaultRest, notes: pe.notes || '' };
+  const timed = pe.mode === 'time' || (pe.mode == null && isTimedName(pe.name));
+  if (timed) {
+    const secs = pe.secs || holdSecs(pe.reps) || (prev && prev.sets[0] && prev.sets[0].secs) || 30;
+    const spec = pe.setsList || Array.from({ length: pe.sets || 3 }, () => ({ secs: pe.secs, kg: pe.weight }));
+    const sets = spec.map((s, i) => {
+      const p = prev ? (prev.sets[i] || prev.sets[prev.sets.length - 1]) : null;
+      return { kg: s.kg ?? pe.weight ?? (p ? p.kg : null), secs: s.secs ?? pe.secs ?? (p && p.secs) ?? secs, reps: null, done: false };
+    });
+    return { ...base, mode: 'time', target: `${secs}s`, sets };
+  }
   const target = pe.reps != null ? String(pe.reps) : '';
   const low = parseInt(target, 10) || null;
   const spec = pe.setsList || Array.from({ length: pe.sets || 3 }, () => ({ reps: low, kg: pe.weight }));
@@ -418,13 +489,22 @@ function makeExercise(pe) {
     const p = prev ? (prev.sets[i] || prev.sets[prev.sets.length - 1]) : null;
     return { kg: s.kg ?? pe.weight ?? (p ? p.kg : null), reps: s.reps ?? low ?? (p ? p.reps : null), done: false };
   });
-  const info = matchExercise(pe.name);
-  return { id: uid(), name: pe.name, dbId: info ? info.id : null, target, rest: pe.rest || S.profile.defaultRest, notes: pe.notes || '', sets };
+  return { ...base, mode: 'reps', target, sets };
+}
+// Switch an exercise between counting reps and timing holds.
+function setMode(ex, mode) {
+  if (ex.mode === mode) return;
+  ex.mode = mode;
+  ex.sets.forEach((s) => {
+    if (s.done) return;
+    if (mode === 'time') { s.secs = s.secs || 30; s.reps = null; } else { s.reps = s.reps || 10; s.secs = null; }
+  });
+  ex.target = mode === 'time' ? `${ex.sets[0].secs || 30}s` : '';
 }
 function startSession(plan) {
   S.active = {
     id: uid(), title: plan.title || (S.draft.type === 'Custom' ? (S.draft.custom || 'Workout') : `${S.draft.type} day`),
-    focus: plan.focus || '', notes: plan.notes || '', startedAt: Date.now(), endedAt: null, rest: null,
+    focus: plan.focus || '', notes: plan.notes || '', startedAt: Date.now(), endedAt: null,
     exercises: plan.exercises.map(makeExercise),
   };
   ui.sel = firstOpenSet();
@@ -434,7 +514,9 @@ function startSession(plan) {
 }
 function repeatSession(ses) {
   S.draft.type = DAY_TYPES.includes(ses.title.split(' ')[0]) ? ses.title.split(' ')[0] : S.draft.type;
-  startSession({ title: ses.title, focus: ses.focus, notes: '', exercises: ses.exercises.map((e) => ({ name: e.name, sets: e.sets.length, reps: e.target, rest: e.rest, notes: e.notes })) });
+  startSession({ title: ses.title, focus: ses.focus, notes: '', exercises: ses.exercises.map((e) => (e.mode === 'time'
+    ? { name: e.name, sets: e.sets.length, mode: 'time', secs: Math.max(...e.sets.map((x) => x.secs || 0)) || null, rest: e.rest, notes: e.notes }
+    : { name: e.name, sets: e.sets.length, reps: e.target, mode: 'reps', rest: e.rest, notes: e.notes })) });
 }
 function firstOpenSet(fromEx, fromIdx) {
   const a = S.active; if (!a) return null;
@@ -447,38 +529,95 @@ function firstOpenSet(fromEx, fromIdx) {
 }
 const findEx = (id) => S.active && S.active.exercises.find((e) => e.id === id);
 
-/* ================= Rest timer ================= */
-function startRest(sec) {
-  if (!S.active) return;
-  S.active.rest = { endsAt: Date.now() + sec * 1000, total: sec, alerted: false };
-  save(); tickRest(); unlockAudio();
+/* ================= Timers =================
+   One timer at a time, stored with timestamps so it stays right after a reload or a trip to Spotify.
+   kind 'rest': after a set.  kind 'work': a timed set (plank).  kind 'free': the quick timer. */
+const LEAD = 3; // seconds of "get ready" before a hold starts
+function startTimer(t) {
+  S.timer = { alerted: false, lastTick: null, ...t };
+  save(true); unlockAudio(); tickTimer();
 }
-function unlockAudio() { try { audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)(); audioCtx.resume(); } catch (e) { /* ignore */ } }
-function tickRest() {
+function startRest(sec, startAt = Date.now()) {
+  startTimer({ kind: 'rest', label: 'Rest', startsAt: startAt, endsAt: startAt + sec * 1000, total: sec });
+}
+function startHold(ex, i) {
+  const s = ex.sets[i], secs = s.secs || 30, now = Date.now();
+  ui.sel = { ex: ex.id, i };
+  startTimer({ kind: 'work', label: `${ex.name}, set ${i + 1}`, ex: ex.id, i, startsAt: now + LEAD * 1000, endsAt: now + (LEAD + secs) * 1000, total: secs });
+  render();
+}
+function startFree(secs) {
+  const now = Date.now();
+  S.profile.timerSecs = secs;
+  startTimer({ kind: 'free', label: 'Timer', startsAt: now + LEAD * 1000, endsAt: now + (LEAD + secs) * 1000, total: secs });
+}
+function clearTimer() { S.timer = null; save(true); tickTimer(); }
+// A hold finished (or was stopped early): log it and roll into rest.
+function completeHold(heldSecs, at = Date.now()) {
+  const t = S.timer, ex = findEx(t.ex), s = ex && ex.sets[t.i];
+  S.timer = null;
+  if (!s) { save(true); tickTimer(); return; }
+  s.secs = Math.max(1, Math.round(heldSecs)); s.done = true;
+  const allDone = S.active.exercises.every((e) => e.sets.every((x) => x.done));
+  ui.sel = firstOpenSet(ex.id, t.i);
+  if (!allDone) startRest(ex.rest, at); else { save(true); toast('Every set done. Tap Finish when you\'re ready.'); }
+  if (route().name === 'workout' && !(document.activeElement && document.activeElement.tagName === 'INPUT')) render();
+}
+function timerButtons(t, phase) {
+  if (phase === 'over') return `<button type="button" data-action="timer-close">Close</button>`;
+  if (t.kind === 'rest') return `<button type="button" data-action="timer-add" data-d="-15" aria-label="15 seconds less">−15</button>
+     <button type="button" data-action="timer-add" data-d="15" aria-label="15 seconds more">+15</button>
+     <button type="button" class="go" data-action="timer-close">Skip</button>`;
+  if (t.kind === 'work') return `<button type="button" data-action="timer-close" aria-label="Cancel this hold">✕</button>
+     <button type="button" class="go" data-action="hold-stop">Done</button>`;
+  return `<button type="button" data-action="timer-add" data-d="15" aria-label="15 seconds more">+15</button>
+     <button type="button" class="go" data-action="timer-close">Stop</button>`;
+}
+function tickTimer() {
   const bar = $('#restbar');
-  const r = S.active && S.active.rest;
-  if (!r) { bar.hidden = true; document.body.classList.remove('resting'); return; }
-  const left = r.endsAt - Date.now();
+  const t = S.timer;
+  if (!t) { bar.hidden = true; bar.dataset.mode = ''; document.body.classList.remove('resting'); return; }
+  const now = Date.now();
+  if (t.kind === 'work' && now >= t.endsAt) {
+    if (now - t.endsAt < 5000) { buzz([250, 120, 400]); beep(); }
+    toast(`${t.total}s held. Set logged.`);
+    completeHold(t.total, t.endsAt); return;
+  }
+  const phase = now < t.startsAt ? 'lead' : now < t.endsAt ? 'run' : 'over';
+  if (phase === 'over' && now - t.endsAt > 4000) { clearTimer(); return; }
   document.body.classList.add('resting');
-  if (left <= -4000) { S.active.rest = null; save(); bar.hidden = true; document.body.classList.remove('resting'); return; }
-  const over = left <= 0;
-  if (over && !r.alerted) { r.alerted = true; save(); buzz([250, 120, 250, 120, 400]); beep(); }
-  const html = over
-    ? `<div class="t">Go</div><div class="lbl">Rest is over. Next set.</div><button type="button" data-action="rest-skip">Close</button>`
-    : `<div class="t">${fmtClock(left + 999)}</div><div class="lbl">Rest</div>
-       <button type="button" data-action="rest-add" data-d="-15" aria-label="15 seconds less">−15</button>
-       <button type="button" data-action="rest-add" data-d="15" aria-label="15 seconds more">+15</button>
-       <button type="button" class="go" data-action="rest-skip">Skip</button>`;
-  if (bar.dataset.mode !== (over ? 'over' : 'run')) { bar.innerHTML = html + '<i class="drain"></i>'; bar.dataset.mode = over ? 'over' : 'run'; }
-  else if (!over) bar.querySelector('.t').textContent = fmtClock(left + 999);
-  bar.classList.toggle('over', over);
-  const d = bar.querySelector('.drain'); if (d) d.style.width = over ? '0%' : `${clamp(left / (r.total * 1000), 0, 1) * 100}%`;
+
+  // Sounds and buzzes: 3-2-1 before a hold, last 3 seconds of a hold, and the end.
+  const secLeft = Math.ceil(((phase === 'lead' ? t.startsAt : t.endsAt) - now) / 1000);
+  const mark = phase + secLeft;
+  if (t.lastTick !== mark) {
+    const first = t.lastTick == null; t.lastTick = mark;
+    if (!first && phase === 'lead' && secLeft <= 3) { tick(); buzz(40); }
+    if (!first && phase === 'run' && t.kind !== 'rest' && secLeft <= 3 && secLeft > 0) { tick(); buzz(40); }
+    if (!first && phase === 'run' && now - t.startsAt < 400 && t.kind !== 'rest') { goTone(); buzz(120); }
+  }
+  if (phase === 'over' && !t.alerted) { t.alerted = true; save(); buzz([250, 120, 250, 120, 400]); beep(); }
+
+  const big = phase === 'lead' ? String(secLeft) : phase === 'run' ? fmtClock(t.endsAt - now + 999) : 'Go';
+  const sub = phase === 'lead' ? `Get ready: ${esc(t.label)}` : phase === 'over' ? (t.kind === 'rest' ? 'Rest is over. Next set.' : 'Time!') : (t.kind === 'work' ? `Hold: ${esc(t.label)}` : esc(t.label));
+  const mode = t.kind + phase;
+  if (bar.dataset.mode !== mode) {
+    bar.innerHTML = `<div class="t"></div><div class="lbl"></div>${timerButtons(t, phase)}<i class="drain"></i>`;
+    bar.dataset.mode = mode;
+  }
+  bar.querySelector('.t').textContent = big;
+  bar.querySelector('.lbl').innerHTML = sub;
+  bar.classList.toggle('over', phase === 'over');
+  bar.classList.toggle('work', t.kind !== 'rest' && phase === 'run');
+  bar.classList.toggle('lead', phase === 'lead');
+  const d = bar.querySelector('.drain');
+  if (d) d.style.width = phase === 'run' ? `${clamp((t.endsAt - now) / (t.total * 1000), 0, 1) * 100}%` : phase === 'lead' ? '100%' : '0%';
   bar.hidden = false;
 }
 setInterval(() => {
-  tickRest();
+  tickTimer();
   const c = $('#wo-clock'); if (c && S.active) c.textContent = fmtClock(Date.now() - S.active.startedAt);
-}, 250);
+}, 200);
 
 /* ================= Wake lock (screen stays on mid-workout) ================= */
 let wakeLock = null;
@@ -490,7 +629,7 @@ async function keepAwake(on) {
     } else if (!on && wakeLock) { await wakeLock.release(); wakeLock = null; }
   } catch (e) { wakeLock = null; }
 }
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { keepAwake(route().name === 'workout' && !!S.active); tickRest(); } });
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { keepAwake(route().name === 'workout' && !!S.active); tickTimer(); } });
 
 /* ================= Icons + art ================= */
 const ICON = {
@@ -579,7 +718,7 @@ function render() {
   });
   renderSheet();
   keepAwake(r.name === 'workout' && !!S.active);
-  tickRest();
+  tickTimer();
 }
 
 /* ================= Views ================= */
@@ -656,15 +795,19 @@ function viewToday() {
       ${past.map((s) => `<button type="button" class="list-item" data-action="repeat" data-id="${s.id}">
           <div class="grow"><div class="title">Repeat ${esc(s.title)}</div><div class="sub">${fmtDate(s.startedAt)}, ${s.exercises.length} exercises, weights from last time</div></div>${ICON.chev}</button>`).join('')}
       <button type="button" class="list-item" data-action="start-empty"><div class="grow"><div class="title">Start an empty workout</div><div class="sub">Add exercises from the library as you go</div></div>${ICON.chev}</button>
+      <button type="button" class="list-item" data-action="timer-sheet"><div class="grow"><div class="title">Quick timer</div><div class="sub">Time a plank or any hold, no workout needed</div></div>${ICON.chev}</button>
     </div>
   </section>`;
 }
 
 function exMeta(ex) {
-  const bits = [];
-  if (ex.target) bits.push(`${ex.sets.length} sets of ${esc(ex.target)}`); else bits.push(`${ex.sets.length} sets`);
-  bits.push(`rest ${fmtRest(ex.rest)}`);
-  return bits.join(', ');
+  const what = ex.mode === 'time' ? `${ex.sets.length} holds` : ex.target ? `${ex.sets.length} sets of ${esc(ex.target)}` : `${ex.sets.length} sets`;
+  return `${what}, <button type="button" class="rest-link" data-action="rest-edit" data-ex="${ex.id}" aria-label="Change rest time, now ${fmtRest(ex.rest)}">rest ${fmtRest(ex.rest)}</button>`;
+}
+// Quick buttons under the selected set: start a rest right now, no set needed.
+function quickRest(ex) {
+  const opts = [...new Set([ex.rest, 60, 90, 120, 180])].sort((a, b) => a - b).slice(0, 4);
+  return `<div class="quick-rest"><span>Rest now</span>${opts.map((v) => `<button type="button" class="chip sm ${v === ex.rest ? 'mine' : ''}" data-action="rest-now" data-v="${v}">${fmtRest(v)}</button>`).join('')}</div>`;
 }
 function viewWorkout() {
   const a = S.active;
@@ -674,7 +817,10 @@ function viewWorkout() {
   <div class="wo-head">
     <div class="spread">
       <span class="num clock" id="wo-clock">${fmtClock(Date.now() - a.startedAt)}</span>
-      <button type="button" class="btn chalk sm" data-action="finish">Finish</button>
+      <div class="row" style="gap:8px">
+        <button type="button" class="btn ghost sm" data-action="timer-sheet">${ICON.clock}Timer</button>
+        <button type="button" class="btn chalk sm" data-action="finish">Finish</button>
+      </div>
     </div>
     <div class="wo-progress" aria-label="${done} of ${total} sets done"><i style="width:${total ? (done / total) * 100 : 0}%"></i></div>
   </div>
@@ -704,31 +850,46 @@ function viewExercise(ex) {
     </div>
     ${ex.notes ? `<p class="ex-note">${esc(ex.notes)}</p>` : ''}
     <div class="sets">
-      <div class="set-h"><span></span><span>Last time</span><span>kg</span><span>Reps</span><span></span></div>
-      ${ex.sets.map((s, i) => {
-        const p = prev ? prev.sets[i] : null;
-        const sel = ui.sel && ui.sel.ex === ex.id && ui.sel.i === i;
-        return `<div class="set ${s.done ? 'done' : ''} ${sel ? 'sel' : ''}" data-action="sel" data-ex="${ex.id}" data-i="${i}">
-          <span class="n">${i + 1}</span>
-          <span class="prev">${p ? `${kgL(p.kg)} × ${p.reps}` : '<span class="faint">New</span>'}</span>
-          <input type="number" inputmode="decimal" step="any" min="0" aria-label="Set ${i + 1} kg" data-field="kg" data-ex="${ex.id}" data-i="${i}" value="${fmtKg(s.kg)}" placeholder="${p ? fmtKg(p.kg) : '0'}">
-          <input type="number" inputmode="numeric" step="1" min="0" aria-label="Set ${i + 1} reps" data-field="reps" data-ex="${ex.id}" data-i="${i}" value="${s.reps ?? ''}" placeholder="${p ? p.reps : ''}">
-          <button type="button" class="check" data-action="done" data-ex="${ex.id}" data-i="${i}" aria-label="${s.done ? 'Undo' : 'Complete'} set ${i + 1}" aria-pressed="${s.done}">${ICON.check}</button>
-        </div>
-        ${sel ? `<div class="loader">
-          <div class="steppers">
-            <div class="stepper"><button type="button" data-action="step" data-field="kg" data-d="-1" aria-label="Less weight">−</button><span>${fmtKg(S.profile.increment)} kg</span><button type="button" data-action="step" data-field="kg" data-d="1" aria-label="More weight">+</button></div>
-            <div class="stepper"><button type="button" data-action="step" data-field="reps" data-d="-1" aria-label="One rep less">−</button><span>1 rep</span><button type="button" data-action="step" data-field="reps" data-d="1" aria-label="One rep more">+</button></div>
-          </div>
-          ${bar && s.kg ? plateSVG(s.kg) : ''}
-        </div>` : ''}`;
-      }).join('')}
+      <div class="set-h"><span></span><span>Last time</span><span>kg</span><span>${ex.mode === 'time' ? 'Sec' : 'Reps'}</span><span></span></div>
+      ${ex.sets.map((s, i) => viewSet(ex, s, i, prev, bar)).join('')}
     </div>
     <div class="ex-foot">
       <button type="button" class="btn ghost sm" data-action="add-set" data-ex="${ex.id}">${ICON.plus}Add set</button>
       ${ex.sets.length > 1 ? `<button type="button" class="btn ghost sm" data-action="del-set" data-ex="${ex.id}">${ICON.minus}Remove set</button>` : ''}
     </div>
   </section>`;
+}
+
+function viewSet(ex, s, i, prev, bar) {
+  const p = prev ? prev.sets[i] : null;
+  const sel = ui.sel && ui.sel.ex === ex.id && ui.sel.i === i;
+  const timed = ex.mode === 'time';
+  const t = S.timer;
+  const running = timed && t && t.kind === 'work' && t.ex === ex.id && t.i === i;
+  const second = timed
+    ? `<input type="number" inputmode="numeric" step="5" min="0" aria-label="Set ${i + 1} seconds" data-field="secs" data-ex="${ex.id}" data-i="${i}" value="${s.secs ?? ''}" placeholder="${p && p.secs ? p.secs : '30'}">`
+    : `<input type="number" inputmode="numeric" step="1" min="0" aria-label="Set ${i + 1} reps" data-field="reps" data-ex="${ex.id}" data-i="${i}" value="${s.reps ?? ''}" placeholder="${p ? p.reps ?? '' : ''}">`;
+  const action = timed && !s.done
+    ? `<button type="button" class="check play ${running ? 'running' : ''}" data-action="hold" data-ex="${ex.id}" data-i="${i}" aria-label="${running ? 'Hold running' : 'Start'} ${s.secs || 30} second timer for set ${i + 1}">${running ? ICON.clock : ICON.play}</button>`
+    : `<button type="button" class="check" data-action="done" data-ex="${ex.id}" data-i="${i}" aria-label="${s.done ? 'Undo' : 'Complete'} set ${i + 1}" aria-pressed="${s.done}">${ICON.check}</button>`;
+  const loader = !sel ? '' : `<div class="loader">
+      <div class="steppers">
+        <div class="stepper"><button type="button" data-action="step" data-field="kg" data-d="-1" aria-label="Less weight">−</button><span>${fmtKg(S.profile.increment)} kg</span><button type="button" data-action="step" data-field="kg" data-d="1" aria-label="More weight">+</button></div>
+        ${timed
+          ? `<div class="stepper"><button type="button" data-action="step" data-field="secs" data-d="-1" aria-label="5 seconds less">−</button><span>5 sec</span><button type="button" data-action="step" data-field="secs" data-d="1" aria-label="5 seconds more">+</button></div>`
+          : `<div class="stepper"><button type="button" data-action="step" data-field="reps" data-d="-1" aria-label="One rep less">−</button><span>1 rep</span><button type="button" data-action="step" data-field="reps" data-d="1" aria-label="One rep more">+</button></div>`}
+      </div>
+      ${!timed && bar && s.kg ? plateSVG(s.kg) : ''}
+      ${quickRest(ex)}
+      ${timed && !s.done ? `<button type="button" class="btn ghost sm block" style="margin-top:8px" data-action="done" data-ex="${ex.id}" data-i="${i}">Log ${s.secs || 30}s without the timer</button>` : ''}
+    </div>`;
+  return `<div class="set ${s.done ? 'done' : ''} ${sel ? 'sel' : ''} ${running ? 'running' : ''}" data-action="sel" data-ex="${ex.id}" data-i="${i}">
+      <span class="n">${i + 1}</span>
+      <span class="prev">${p ? setLabel(p) : '<span class="faint">New</span>'}</span>
+      <input type="number" inputmode="decimal" step="any" min="0" aria-label="Set ${i + 1} kg" data-field="kg" data-ex="${ex.id}" data-i="${i}" value="${fmtKg(s.kg)}" placeholder="${p && p.kg ? fmtKg(p.kg) : timed ? '' : '0'}">
+      ${second}
+      ${action}
+    </div>${loader}`;
 }
 
 function viewHistory() {
@@ -767,8 +928,9 @@ function viewSession(id) {
   <section class="section"><h2>Every set</h2>
     ${s.exercises.map((ex) => {
       const ds = doneSets(ex); if (!ds.length) return '';
-      const best = ds.reduce((a, x) => (e1rm(x.kg, x.reps) > e1rm(a.kg, a.reps) ? x : a), ds[0]);
-      return `<div class="log-ex"><h3>${esc(ex.name)}</h3><div class="log-sets">${ds.map((x) => `<span class="${x === best && x.kg ? 'best' : ''}">${kgL(x.kg)} × ${x.reps}</span>`).join('')}</div></div>`;
+      const score = (x) => isTimedSet(x) ? x.secs : e1rm(x.kg, x.reps);
+      const best = ds.reduce((a, x) => (score(x) > score(a) ? x : a), ds[0]);
+      return `<div class="log-ex"><h3>${esc(ex.name)}</h3><div class="log-sets">${ds.map((x) => `<span class="${x === best && (x.kg || isTimedSet(x)) ? 'best' : ''}">${setLabel(x)}</span>`).join('')}</div></div>`;
     }).join('')}
   </section>
   <div class="finish-zone">
@@ -788,8 +950,9 @@ function exerciseSeries() {
       e.points.push({ at: s.startedAt, sid: s.id,
         e1rm: Math.max(...ds.map((x) => e1rm(x.kg, x.reps))),
         heavy: Math.max(...ds.map((x) => x.kg || 0)),
-        volume: ds.reduce((a, x) => a + (x.kg || 0) * x.reps, 0),
-        reps: Math.max(...ds.map((x) => x.reps)), sets: ds });
+        volume: ds.reduce((a, x) => a + (x.kg || 0) * (x.reps || 0), 0),
+        reps: Math.max(...ds.map((x) => x.reps || 0)),
+        secs: Math.max(...ds.map((x) => x.secs || 0)), sets: ds });
     }
   }
   return [...map.values()].sort((a, b) => b.points[b.points.length - 1].at - a.points[a.points.length - 1].at);
@@ -806,9 +969,11 @@ function viewProgress() {
   return `<header class="page-head"><h1>Progress</h1><p>Estimated one-rep max per exercise, from your best set each session.</p></header>
   <div class="list">${series.map((e) => {
     const last = e.points[e.points.length - 1];
-    const vals = e.points.map((p) => p.e1rm || p.reps);
+    const held = e.points.every((p) => p.secs && !p.reps);
+    const vals = e.points.map((p) => held ? p.secs : (p.e1rm || p.reps));
+    const bestTxt = held ? Math.max(...e.points.map((p) => p.secs)) + 's hold' : last.heavy ? fmtKg(Math.max(...e.points.map((p) => p.heavy))) + ' kg' : Math.max(...e.points.map((p) => p.reps)) + ' reps';
     return `<a class="list-item" href="#/progress/${encodeURIComponent(e.key)}">
-      <div class="grow"><div class="title">${esc(e.name)}</div><div class="sub">${e.points.length} session${e.points.length === 1 ? '' : 's'}, best ${last.heavy ? fmtKg(Math.max(...e.points.map((p) => p.heavy))) + ' kg' : Math.max(...e.points.map((p) => p.reps)) + ' reps'}</div></div>
+      <div class="grow"><div class="title">${esc(e.name)}</div><div class="sub">${e.points.length} session${e.points.length === 1 ? '' : 's'}, best ${bestTxt}</div></div>
       ${vals.length > 1 ? `<svg class="spark" viewBox="0 0 72 28" aria-hidden="true"><path d="${sparkPath(vals, 72, 28)}"/></svg>` : ''}${ICON.chev}</a>`;
   }).join('')}</div>`;
 }
@@ -816,10 +981,11 @@ function viewExerciseProgress(key) {
   const e = exerciseSeries().find((x) => x.key === key);
   if (!e) return `<div class="empty"><h3>No data for this exercise</h3><a class="btn" href="#/progress">Back to progress</a></div>`;
   const m = ui.progressMetric;
-  const bodyweight = e.points.every((p) => !p.heavy);
-  const metric = bodyweight ? 'reps' : m;
+  const held = e.points.every((p) => p.secs && !p.reps);
+  const bodyweight = held || e.points.every((p) => !p.heavy);
+  const metric = held ? 'secs' : bodyweight ? 'reps' : m;
   const vals = e.points.map((p) => p[metric]);
-  const unit = metric === 'reps' ? 'reps' : 'kg';
+  const unit = metric === 'reps' ? 'reps' : metric === 'secs' ? 'sec' : 'kg';
   const best = Math.max(...vals);
   const W = 320, H = 170, padL = 34, padB = 22, padT = 10, padR = 8;
   const min = Math.min(...vals), max = Math.max(...vals), lo = Math.floor(min * 0.95), hi = Math.ceil(max * 1.03) || 1, span = hi - lo || 1;
@@ -828,7 +994,7 @@ function viewExerciseProgress(key) {
   const path = vals.map((v, i) => `${i ? 'L' : 'M'}${X(i).toFixed(1)},${Y(v).toFixed(1)}`).join(' ');
   const area = vals.length > 1 ? `${path} L${X(vals.length - 1).toFixed(1)},${H - padB} L${X(0).toFixed(1)},${H - padB} Z` : '';
   const grid = [lo, lo + span / 2, hi].map((g) => `<line x1="${padL}" x2="${W - padR}" y1="${Y(g)}" y2="${Y(g)}" stroke="rgba(238,235,227,.08)"/><text x="${padL - 6}" y="${Y(g) + 4}" text-anchor="end" font-size="10" fill="#868A8F">${Math.round(g)}</text>`).join('');
-  const label = { e1rm: 'Estimated max', heavy: 'Heaviest set', volume: 'Volume', reps: 'Most reps' }[metric];
+  const label = { e1rm: 'Estimated max', heavy: 'Heaviest set', volume: 'Volume', reps: 'Most reps', secs: 'Longest hold' }[metric];
   return `<a class="btn ghost sm" href="#/progress">${ICON.back}Progress</a>
   <header class="page-head" style="margin-top:18px"><h1 style="font-size:44px">${esc(e.name)}</h1></header>
   <div class="big-best"><span class="num">${fmtKg(Math.round(best * 10) / 10)}<small> ${unit}</small></span><div class="muted small">${label}, best of ${e.points.length} session${e.points.length === 1 ? '' : 's'}</div></div>
@@ -843,8 +1009,8 @@ function viewExerciseProgress(key) {
     ${vals.length > 1 ? `<text x="${W - padR}" y="${H - 5}" font-size="10" fill="#868A8F" text-anchor="end">${fmtDate(e.points[e.points.length - 1].at)}</text>` : ''}
   </svg></div>
   <section class="section"><h2>Sessions</h2>
-    ${[...e.points].reverse().map((p) => `<a class="log-ex" href="#/session/${p.sid}" style="display:block;text-decoration:none"><div class="spread"><b>${fmtDate(p.at)}</b><span class="muted small">${metric === 'reps' ? '' : `est. max ${Math.round(p.e1rm)} kg`}</span></div>
-      <div class="log-sets" style="margin-top:6px">${p.sets.map((x) => `<span>${kgL(x.kg)} × ${x.reps}</span>`).join('')}</div></a>`).join('')}
+    ${[...e.points].reverse().map((p) => `<a class="log-ex" href="#/session/${p.sid}" style="display:block;text-decoration:none"><div class="spread"><b>${fmtDate(p.at)}</b><span class="muted small">${metric === 'reps' || metric === 'secs' ? '' : `est. max ${Math.round(p.e1rm)} kg`}</span></div>
+      <div class="log-sets" style="margin-top:6px">${p.sets.map((x) => `<span>${setLabel(x)}</span>`).join('')}</div></a>`).join('')}
   </section>`;
 }
 
@@ -862,6 +1028,15 @@ function viewSettings() {
     <label class="field" style="flex:1"><span>Weight step</span>
       <select class="input" data-bind-profile="increment" data-num="1">${[1, 1.25, 2, 2.5, 5].map((s) => `<option value="${s}" ${p.increment === s ? 'selected' : ''}>${s} kg</option>`).join('')}</select></label>
   </div>
+
+  <label class="field"><span>When a timer ends</span>
+    <select class="input" data-bind-profile="sound" data-bool="1">
+      <option value="1" ${p.sound ? 'selected' : ''}>Beep and vibrate</option>
+      <option value="0" ${!p.sound ? 'selected' : ''}>Vibrate only, no sound</option>
+    </select></label>
+  <p class="faint small" style="margin-top:8px">${CAN_MIX
+    ? 'Beeps play on top of Spotify or YouTube without pausing your music.' + (IS_IOS ? ' On iPhone the ringer switch must be on to hear them.' : '')
+    : 'This iPhone can\'t play a beep without pausing your music, so Setlist stays silent and flashes the screen instead. Updating iOS fixes this.'}${IS_IOS ? ' iPhones don\'t vibrate for web apps.' : ''}</p>
 
   <section class="section"><h2>Your data</h2>
     <p class="muted small">Everything is stored on this phone only. Back it up now and then, or move it to a new phone.</p>
@@ -898,9 +1073,22 @@ function renderSheet() {
       <button type="button" data-action="howto" data-ex="${ex.id}">${ICON.info}How to do it</button>
       <button type="button" data-action="swap" data-ex="${ex.id}">${ICON.swap}Swap for another exercise</button>
       <button type="button" data-action="rest-edit" data-ex="${ex.id}">${ICON.clock}Rest time: ${fmtRest(ex.rest)}</button>
+      ${ex.mode === 'time'
+        ? `<button type="button" data-action="mode" data-v="reps" data-ex="${ex.id}">${ICON.swap}Count reps instead of time</button>`
+        : `<button type="button" data-action="mode" data-v="time" data-ex="${ex.id}">${ICON.clock}Use a timer per set (planks, holds)</button>`}
       ${idx > 0 ? `<button type="button" data-action="move" data-d="-1" data-ex="${ex.id}">${ICON.up}Move up</button>` : ''}
       ${idx < S.active.exercises.length - 1 ? `<button type="button" data-action="move" data-d="1" data-ex="${ex.id}">${ICON.down}Move down</button>` : ''}
       <button type="button" class="red" data-action="del-ex" data-ex="${ex.id}">${ICON.trash}Remove exercise</button></div>`;
+  } else if (s.type === 'timer') {
+    const v = ui.timerSecs || 30;
+    body = `<h2>Timer</h2><p class="muted">For planks, holds, or anything you want to time. A 3 second countdown comes first.</p>
+      <div class="timer-pick">
+        <button type="button" class="round" data-action="timer-set" data-d="-5" aria-label="5 seconds less">−</button>
+        <output class="num" aria-live="polite">${fmtRest(v)}</output>
+        <button type="button" class="round" data-action="timer-set" data-d="5" aria-label="5 seconds more">+</button>
+      </div>
+      <div class="chips" style="justify-content:center">${[20, 30, 45, 60, 90, 120, 180].map((x) => `<button type="button" class="chip" data-action="timer-set" data-v="${x}" aria-pressed="${v === x}">${fmtRest(x)}</button>`).join('')}</div>
+      <button type="button" class="btn chalk block" style="margin-top:18px" data-action="timer-start">${ICON.play}Start ${fmtRest(v)} timer</button>`;
   } else if (s.type === 'rest') {
     const ex = findEx(s.ex);
     body = `<h2>Rest time</h2><p class="muted">For ${esc(ex.name)}</p><div class="chips">${[45, 60, 75, 90, 120, 150, 180, 240, 300].map((v) => `<button type="button" class="chip" data-action="rest-set" data-ex="${ex.id}" data-v="${v}" aria-pressed="${ex.rest === v}">${fmtRest(v)}</button>`).join('')}</div>`;
@@ -998,9 +1186,11 @@ const actions = {
     if (!s.done) {
       const prev = lastPerformance(ex.name);
       const p = prev ? prev.sets[i] || prev.sets[prev.sets.length - 1] : null;
-      if (s.reps == null || s.reps === '') s.reps = p ? p.reps : parseInt(ex.target, 10) || null;
+      const timed = ex.mode === 'time', f = timed ? 'secs' : 'reps';
+      if (s[f] == null || s[f] === '') s[f] = timed ? (p && p.secs) || holdSecs(ex.target) || 30 : p ? p.reps : parseInt(ex.target, 10) || null;
       if ((s.kg == null || s.kg === '') && p) s.kg = p.kg;
-      if (!s.reps) { toast('Enter how many reps you did.'); ui.sel = { ex: ex.id, i }; render(); $(`input[data-field="reps"][data-ex="${ex.id}"][data-i="${i}"]`)?.focus(); return; }
+      if (!s[f]) { toast(timed ? 'Enter how many seconds you held it.' : 'Enter how many reps you did.'); ui.sel = { ex: ex.id, i }; render(); $(`input[data-field="${f}"][data-ex="${ex.id}"][data-i="${i}"]`)?.focus(); return; }
+      if (S.timer && S.timer.kind === 'work' && S.timer.ex === ex.id && S.timer.i === i) S.timer = null;
       s.done = true; buzz(30);
       const allDone = S.active.exercises.every((e) => e.sets.every((x) => x.done));
       if (!allDone) startRest(ex.rest);
@@ -1017,7 +1207,7 @@ const actions = {
     if (!ui.sel) return;
     const ex = findEx(ui.sel.ex), s = ex && ex.sets[ui.sel.i]; if (!s) return;
     const d = +el.dataset.d, f = el.dataset.field;
-    const next = f === 'kg' ? Math.max(0, round((s.kg || 0) + d * S.profile.increment, 0.25)) : Math.max(0, (s.reps || 0) + d);
+    const next = f === 'kg' ? Math.max(0, round((s.kg || 0) + d * S.profile.increment, 0.25)) : f === 'secs' ? Math.max(5, (s.secs || 0) + d * 5) : Math.max(0, (s.reps || 0) + d);
     setField(ex.id, ui.sel.i, f, next);
     render();
   },
@@ -1051,8 +1241,35 @@ const actions = {
   'pick-custom'(el) { if (el.dataset.v) pickExercise(null, el.dataset.v); },
   'close-sheet'() { closeSheet(); },
   'confirm-yes'() { const fn = confirmFn; confirmFn = null; closeSheet(); fn && fn(); },
-  'rest-add'(el) { const r = S.active && S.active.rest; if (!r) return; r.endsAt += +el.dataset.d * 1000; r.total = Math.max(r.total + +el.dataset.d, 1); save(); tickRest(); },
-  'rest-skip'() { if (S.active) { S.active.rest = null; save(); } tickRest(); },
+  'timer-add'(el) {
+    const t = S.timer; if (!t) return;
+    const d = +el.dataset.d * 1000;
+    t.endsAt = Math.max(Date.now() + 1000, t.endsAt + d); t.total = Math.max(1, t.total + d / 1000); save(); tickTimer();
+  },
+  'timer-close'() {
+    const t = S.timer; S.timer = null; save(true); tickTimer();
+    if (t && t.kind === 'work') render();
+  },
+  'hold-stop'() {
+    const t = S.timer; if (!t || t.kind !== 'work') return;
+    const held = Math.max(0, (Date.now() - t.startsAt) / 1000);
+    if (held < 1) { S.timer = null; save(true); tickTimer(); render(); return; }
+    completeHold(held);
+  },
+  hold(el) {
+    const ex = findEx(el.dataset.ex), i = +el.dataset.i;
+    const t = S.timer;
+    if (t && t.kind === 'work' && t.ex === ex.id && t.i === i) return;
+    startHold(ex, i);
+  },
+  'rest-now'(el) { startRest(+el.dataset.v); },
+  'timer-sheet'() { ui.timerSecs = S.profile.timerSecs || 30; openSheet({ type: 'timer' }); },
+  'timer-set'(el) { ui.timerSecs = clamp(el.dataset.v ? +el.dataset.v : (ui.timerSecs || 30) + +el.dataset.d, 5, 3600); renderSheet(); },
+  'timer-start'() { const secs = ui.timerSecs || 30; closeSheet(); startFree(secs); },
+  mode(el) {
+    const ex = findEx(el.dataset.ex); setMode(ex, el.dataset.v); save(true); closeSheet(); render();
+    toast(el.dataset.v === 'time' ? `${ex.name} now uses a timer per set.` : `${ex.name} now counts reps.`);
+  },
   finish() {
     const a = S.active;
     const done = a.exercises.reduce((x, e) => x + doneSets(e).length, 0);
@@ -1081,11 +1298,12 @@ const actions = {
     });
   },
 };
-function discard() { S.active = null; ui.sel = null; save(true); location.hash = '#/'; render(); }
+function discard() { S.active = null; ui.sel = null; if (S.timer && S.timer.kind !== 'free') S.timer = null; save(true); location.hash = '#/'; render(); }
 function finishWorkout() {
   const a = S.active;
-  a.endedAt = Date.now(); a.rest = null;
-  a.exercises = a.exercises.map((e) => ({ ...e, sets: e.sets.filter((s) => s.done && s.reps > 0) })).filter((e) => e.sets.length);
+  a.endedAt = Date.now();
+  if (S.timer && S.timer.kind !== 'free') S.timer = null;
+  a.exercises = a.exercises.map((e) => ({ ...e, sets: e.sets.filter((s) => s.done && (s.reps > 0 || s.secs > 0)) })).filter((e) => e.sets.length);
   S.sessions.unshift(a); S.active = null; ui.sel = null; ui.fresh = a.id;
   save(true); buzz([60, 60, 120]);
   location.hash = '#/session/' + a.id;
@@ -1129,9 +1347,9 @@ document.addEventListener('input', (ev) => {
     const pv = $('.prompt-preview'); if (pv) pv.textContent = buildPrompt();
     const st = $('.step.done'); if (st && t.dataset.bind !== 'paste') { st.classList.remove('done'); const b = $('[data-action="copy-prompt"]'); if (b) b.innerHTML = ICON.copy + 'Copy prompt'; }
   } else if (t.dataset.bindProfile) {
-    S.profile[t.dataset.bindProfile] = t.dataset.num ? +t.value : t.value; save();
+    S.profile[t.dataset.bindProfile] = t.dataset.bool ? t.value === '1' : t.dataset.num ? +t.value : t.value; save();
   } else if (t.dataset.field && t.tagName === 'INPUT') {
-    const raw = t.value === '' ? null : (t.dataset.field === 'reps' ? parseInt(t.value, 10) : parseFloat(t.value.replace(',', '.')));
+    const raw = t.value === '' ? null : (t.dataset.field === 'kg' ? parseFloat(t.value.replace(',', '.')) : parseInt(t.value, 10));
     const v = (raw == null || isNaN(raw)) ? null : raw;
     const followers = setField(t.dataset.ex, +t.dataset.i, t.dataset.field, v);
     for (const j of followers) {
@@ -1184,7 +1402,7 @@ document.addEventListener('keydown', (ev) => {
 });
 
 /* ================= Boot ================= */
-if (S.active) ui.sel = firstOpenSet();
+if (S.active) { delete S.active.rest; ui.sel = firstOpenSet(); }
 render();
 loadDB();
 if ('serviceWorker' in navigator && location.protocol !== 'file:') {
