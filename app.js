@@ -687,6 +687,151 @@ function plateSVG(total) {
     <div class="per-side"><b>${label}</b>${load.plates.length ? 'Per side. ' : ''}${note}</div></div>`;
 }
 
+
+/* ================= One-time import of old ChatGPT workouts ================= */
+const IMPORT_PROMPT = [
+  "I'm moving my workout log into a gym app. Go through this whole conversation and list every workout I did, oldest first.",
+  '',
+  'Reply with only one JSON code block in exactly this format:',
+  '{"setlist_import": 1, "workouts": [',
+  '  {"date": "2026-11-03", "title": "Push day", "exercises": [',
+  '    {"name": "Bench Press", "sets": [{"kg": 60, "reps": 8}, {"kg": 60, "reps": 8}, {"kg": 62.5, "reps": 6}]},',
+  '    {"name": "Plank", "sets": [{"seconds": 45}, {"seconds": 45}]}',
+  '  ]}',
+  ']}',
+  '',
+  'Rules:',
+  '- One object per set, so 3 sets means 3 objects.',
+  '- If I told you what I actually lifted, use those numbers. Otherwise use what you planned for me.',
+  '- kg is the weight per set. Use 0 for bodyweight. For timed exercises such as planks, use "seconds" instead of "reps".',
+  '- Use the plain, common English exercise name.',
+  "- Dates as YYYY-MM-DD. If you don't know the exact date, give your best estimate. Leave out workouts you can't place at all.",
+  '- Leave out workouts I planned but told you I skipped.',
+  '- If there are more than 15 workouts, send the oldest 15 first and wait until I say "next".',
+].join('\n');
+
+function parseDay(v) {
+  if (!v) return null;
+  const t = String(v);
+  let m = t.match(/(\d{4})-(\d{1,2})-(\d{1,2})/);
+  if (m) return new Date(+m[1], +m[2] - 1, +m[3], 18).getTime();
+  m = t.match(/(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})/);
+  if (m) return new Date(+m[3], +m[2] - 1, +m[1], 18).getTime();
+  const d = Date.parse(t);
+  return isNaN(d) ? null : d;
+}
+function importExercise(e) {
+  if (!e) return null;
+  const name = String(e.name || e.exercise || '').trim();
+  if (!name) return null;
+  const raw = Array.isArray(e.sets) ? e.sets
+    : Array.from({ length: clamp(parseInt(e.sets, 10) || 0, 0, 12) }, () => ({ kg: e.kg ?? e.weight, reps: e.reps, seconds: e.seconds ?? e.secs }));
+  const sets = raw.map((x) => {
+    if (typeof x === 'number') return { kg: null, reps: x, secs: null, done: true };
+    if (!x || typeof x !== 'object') return null;
+    const kg = numFrom(x.kg ?? x.weight);
+    const reps = parseInt(x.reps, 10) || null;
+    const secs = holdSecs(x.seconds ?? x.secs ?? x.duration ?? x.time) || null;
+    return { kg: kg > 0 ? kg : null, reps: reps || null, secs: reps ? null : secs, done: true };
+  }).filter((x) => x && (x.reps > 0 || x.secs > 0));
+  if (!sets.length) return null;
+  const timed = sets.every((x) => x.secs > 0);
+  let target;
+  if (timed) target = `${Math.max(...sets.map((x) => x.secs))}s`;
+  else {
+    const count = {};
+    sets.forEach((x) => { count[x.reps] = (count[x.reps] || 0) + 1; });
+    target = String(Object.keys(count).sort((a, b) => count[b] - count[a])[0]);
+  }
+  const info = matchExercise(name);
+  return { id: uid(), name, dbId: info ? info.id : null, rest: S.profile.defaultRest, notes: '', mode: timed ? 'time' : 'reps', target, sets };
+}
+function parseHistory(text) {
+  text = String(text || '').trim();
+  if (!text) throw new Error('Paste ChatGPT\'s answer into the box first.');
+  const obj = tryJSON(text);
+  const list = obj && (Array.isArray(obj) ? obj : obj.workouts || obj.sessions || obj.history);
+  if (!Array.isArray(list)) throw new Error('No workouts found in that text. Copy ChatGPT\'s whole answer, including the JSON block.');
+  const out = [];
+  let skipped = 0;
+  for (const w of list) {
+    const at = w && parseDay(w.date || w.day);
+    const exercises = at && at < Date.now() + 864e5 ? (w.exercises || []).map(importExercise).filter(Boolean) : [];
+    if (!exercises.length) { skipped++; continue; }
+    const mins = clamp(parseInt(w.duration_min || w.minutes, 10) || 60, 10, 240);
+    out.push({ id: uid(), title: String(w.title || w.name || 'Workout').trim(), focus: '', notes: String(w.notes || ''), startedAt: at, endedAt: at + mins * 6e4, exercises });
+  }
+  if (!out.length) throw new Error('ChatGPT\'s answer has no workouts with a date and logged sets. Ask it to fill in dates and sets.');
+  // Leave out workouts Setlist already has: same day and the same title or an exercise in common.
+  const canon = (n) => { const m = matchExercise(n); return m ? m.id : exKey(n); };
+  const seen = new Map();
+  const mark = (ses) => {
+    const k = isoDay(ses.startedAt);
+    if (!seen.has(k)) seen.set(k, new Set());
+    seen.get(k).add('title:' + exKey(ses.title));
+    ses.exercises.forEach((e) => seen.get(k).add(canon(e.name)));
+  };
+  S.sessions.forEach(mark);
+  const fresh = [];
+  let dupes = 0;
+  for (const w of out.sort((a, b) => a.startedAt - b.startedAt)) {
+    const have = seen.get(isoDay(w.startedAt));
+    if (have && (have.has('title:' + exKey(w.title)) || w.exercises.some((e) => have.has(canon(e.name))))) { dupes++; continue; }
+    fresh.push(w); mark(w);
+  }
+  return { fresh, dupes, skipped };
+}
+function viewImport() {
+  const im = ui.imp || (ui.imp = { text: '', found: null, err: '' });
+  const last = S.lastImport && S.sessions.some((x) => x.importId === S.lastImport.id) ? S.lastImport : null;
+  let result = '';
+  if (im.found) {
+    const { fresh, dupes, skipped } = im.found;
+    const extra = [dupes ? `${dupes} already in your history` : '', skipped ? `${skipped} without a date or sets` : ''].filter(Boolean).join(', ');
+    if (!fresh.length) {
+      result = `<div class="parse-error">Nothing new to add${extra ? `: ${extra}` : ''}.</div>`;
+    } else {
+      const n = fresh.length, plural = n === 1 ? '' : 's';
+      const rows = [...fresh].reverse().slice(0, 8).map((w) => {
+        const d = new Date(w.startedAt);
+        return `<div class="list-item"><div class="date-tile"><span class="num">${d.getDate()}</span><span>${MONTHS[d.getMonth()].slice(0, 3)}</span></div>
+          <div class="grow"><div class="title">${esc(w.title)}</div><div class="sub">${esc(w.exercises.map((e) => e.name).join(', '))}</div></div></div>`;
+      }).join('');
+      result = `<div class="import-result">
+        <p><b>${n} workout${plural}</b> from ${fmtDate(fresh[0].startedAt)} to ${fmtDate(fresh[n - 1].startedAt)}.${extra ? ` Left out: ${extra}.` : ''}</p>
+        <div class="list">${rows}</div>${n > 8 ? `<p class="faint small">And ${n - 8} more.</p>` : ''}
+        <button type="button" class="btn chalk block" data-action="import-commit">Add ${n} workout${plural} to history</button></div>`;
+    }
+  }
+  return `<a class="btn ghost sm" href="#/settings">${ICON.back}You</a>
+  <header class="page-head"><h1>Import from ChatGPT</h1>
+    <p>Bring your old workouts over once, so your history, records and progress charts start full.</p></header>
+  <div class="steps">
+    <section class="step ${im.copied ? 'done' : ''}">
+      <h3>Ask ChatGPT for your history</h3>
+      <p>Paste this prompt into the ChatGPT chat where you planned your workouts. Used more than one chat? Repeat this for each one. Workouts that are already in Setlist get left out.</p>
+      <div class="actions">
+        <button type="button" class="btn chalk" data-action="import-copy">${ICON.copy}${im.copied ? 'Copied' : 'Copy prompt'}</button>
+        <a class="btn ghost" href="https://chatgpt.com/" target="_blank" rel="noopener">${ICON.ext}Open ChatGPT</a>
+      </div>
+      <details><summary class="small faint" style="margin-top:10px;cursor:pointer">See the prompt</summary><div class="prompt-preview">${esc(IMPORT_PROMPT)}</div></details>
+    </section>
+    <section class="step">
+      <h3>Paste the answer here</h3>
+      <p>If ChatGPT sends your history in parts, add each part on its own.</p>
+      <textarea class="input" data-bind-imp="1" placeholder="Paste ChatGPT's answer" rows="4">${esc(im.text)}</textarea>
+      ${im.err ? `<div class="parse-error">${esc(im.err)}</div>` : ''}
+      <div class="actions">
+        <button type="button" class="btn chalk" data-action="import-check">Check workouts</button>
+        <button type="button" class="btn ghost" data-action="import-paste">${ICON.paste}Paste</button>
+      </div>
+      ${result}
+    </section>
+  </div>
+  ${last ? `<section class="section"><h2>Last import</h2><p class="muted small">${last.count} workout${last.count === 1 ? '' : 's'} added on ${fmtDate(last.at)}.</p>
+    <button type="button" class="btn ghost block" data-action="import-undo">Undo this import</button></section>` : ''}`;
+}
+
 /* ================= Router ================= */
 function route() {
   const h = location.hash.replace(/^#\/?/, '');
@@ -704,9 +849,10 @@ function render() {
   else if (r.name === 'session') html = viewSession(r.arg);
   else if (r.name === 'progress') html = r.arg ? viewExerciseProgress(r.arg) : viewProgress();
   else if (r.name === 'settings') html = viewSettings();
+  else if (r.name === 'import') html = viewImport();
   else html = viewToday();
   main.innerHTML = html;
-  const tab = { workout: 'today', session: 'history' }[r.name] || r.name;
+  const tab = { workout: 'today', session: 'history', import: 'settings' }[r.name] || r.name;
   document.querySelectorAll('#tabbar a').forEach((a) => {
     a.classList.toggle('on', a.dataset.tab === tab);
     if (a.dataset.tab === 'today') {
@@ -895,7 +1041,7 @@ function viewSet(ex, s, i, prev, bar) {
 function viewHistory() {
   const all = finished();
   if (!all.length) return `<header class="page-head"><h1>History</h1></header>
-    <div class="empty"><h3>Nothing logged yet</h3><p>Finished workouts show up here with every set you did.</p><a class="btn chalk" href="#/">Start a workout</a></div>`;
+    <div class="empty"><h3>Nothing logged yet</h3><p>Finished workouts show up here with every set you did.</p><a class="btn chalk" href="#/">Start a workout</a><a class="btn ghost" href="#/import">Import old workouts from ChatGPT</a></div>`;
   let out = `<header class="page-head"><h1>History</h1><p>${all.length} workout${all.length === 1 ? '' : 's'}, ${fmtTonnes(all.reduce((a, s) => a + sessionVolume(s), 0))} lifted in total.</p></header>`;
   let month = '';
   for (const s of all) {
@@ -1041,6 +1187,7 @@ function viewSettings() {
   <section class="section"><h2>Your data</h2>
     <p class="muted small">Everything is stored on this phone only. Back it up now and then, or move it to a new phone.</p>
     <div class="stack">
+      <a class="btn block chalk" href="#/import">Import old workouts from ChatGPT</a>
       <button type="button" class="btn block" data-action="export">Download backup</button>
       <label class="btn block ghost" style="cursor:pointer">Restore from backup<input type="file" accept="application/json,.json" data-action="import" class="sr"></label>
     </div>
@@ -1291,6 +1438,41 @@ const actions = {
     document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 500);
     toast('Backup downloaded.');
   },
+  async 'import-copy'() {
+    const ok = await copyText(IMPORT_PROMPT);
+    if (ok) { ui.imp.copied = true; render(); toast('Prompt copied. Paste it into your ChatGPT chat.'); } else toast('Copy failed. Open "See the prompt" and copy it by hand.');
+  },
+  async 'import-paste'() {
+    try {
+      const t = await navigator.clipboard.readText();
+      if (!t) { toast('Your clipboard is empty.'); return; }
+      ui.imp.text = t; actions['import-check']();
+    } catch (e) { toast('Long-press the box and choose Paste.'); $('[data-bind-imp]')?.focus(); }
+  },
+  'import-check'() {
+    const im = ui.imp;
+    try { im.found = parseHistory(im.text); im.err = ''; } catch (e) { im.found = null; im.err = e.message; }
+    render();
+    setTimeout(() => $('.import-result, .parse-error')?.scrollIntoView({ block: 'center', behavior: 'smooth' }), 60);
+  },
+  'import-commit'() {
+    const fresh = ui.imp.found && ui.imp.found.fresh;
+    if (!fresh || !fresh.length) return;
+    const id = uid();
+    fresh.forEach((w) => { w.importId = id; S.sessions.push(w); });
+    S.sessions.sort((a, b) => b.startedAt - a.startedAt);
+    S.lastImport = { id, count: fresh.length, at: Date.now() };
+    ui.imp = { text: '', found: null, err: '', copied: ui.imp.copied };
+    save(true); render(); window.scrollTo(0, 0);
+    toast(`${fresh.length} workout${fresh.length === 1 ? '' : 's'} added to your history.`);
+  },
+  'import-undo'() {
+    const last = S.lastImport; if (!last) return;
+    confirmSheet({ title: 'Undo this import?', text: `The ${last.count} imported workout${last.count === 1 ? '' : 's'} are removed. Workouts you logged in Setlist stay.`, yes: 'Remove imported workouts', danger: true }, () => {
+      S.sessions = S.sessions.filter((x) => x.importId !== last.id); S.lastImport = null;
+      save(true); render(); toast('Import undone.');
+    });
+  },
   'retry-db'() { dbState = 'idle'; loadDB(); render(); },
   reset() {
     confirmSheet({ title: 'Delete all data?', text: 'Every workout, record and setting on this device is removed. This cannot be undone.', yes: 'Delete all data', danger: true }, () => {
@@ -1346,6 +1528,9 @@ document.addEventListener('input', (ev) => {
     save();
     const pv = $('.prompt-preview'); if (pv) pv.textContent = buildPrompt();
     const st = $('.step.done'); if (st && t.dataset.bind !== 'paste') { st.classList.remove('done'); const b = $('[data-action="copy-prompt"]'); if (b) b.innerHTML = ICON.copy + 'Copy prompt'; }
+  } else if (t.dataset.bindImp) {
+    ui.imp.text = t.value;
+    if (ui.imp.found || ui.imp.err) { ui.imp.found = null; ui.imp.err = ''; $('.import-result')?.remove(); $('.step .parse-error')?.remove(); }
   } else if (t.dataset.bindProfile) {
     S.profile[t.dataset.bindProfile] = t.dataset.bool ? t.value === '1' : t.dataset.num ? +t.value : t.value; save();
   } else if (t.dataset.field && t.tagName === 'INPUT') {

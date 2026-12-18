@@ -435,3 +435,9 @@ textarea.input { min-height: 120px; line-height: 1.4; }
 #restbar.lead .lbl { color: rgba(31, 34, 40, .75); }
 #restbar.lead .drain { background: rgba(31, 34, 40, .35); }
 #restbar .lbl { overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+
+/* ---------- Import from ChatGPT ---------- */
+.import-result { margin-top: 18px; display: grid; gap: 12px; }
+.import-result p { margin: 0; }
+.import-result .list-item .sub { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.empty .btn + .btn { margin-top: 10px; }
